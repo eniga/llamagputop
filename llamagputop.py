@@ -1333,7 +1333,8 @@ def discover_llama_servers():
         flavor = "llama.cpp" if executable == "llama-server" else executable
         out.append({"pid": os.path.basename(p), "port": port,
                     "host": _host_of(cmd), "model_hint": model, "flavor": flavor})
-    for srv in discover_vllm_servers() + discover_radiance_servers():
+    for srv in (discover_vllm_servers() + discover_radiance_servers()
+                + discover_tharel_servers()):
         if srv["port"] not in seen:
             seen.add(srv["port"])
             out.append(srv)
@@ -1764,6 +1765,100 @@ def vllm_spec_from_cmd(cmd):
     return method or "draft", head, (str(n) if n is not None else None)
 
 
+# ------------------------------------------------------------ Tharel server probe
+def _is_tharel(comm, cmd):
+    """The Tharel server process. The same binary also runs `eval`, `quantize` and the
+    GPU benchmarks, which answer no HTTP, so the command decides. In a container the
+    host's process list carries a `docker-init` or `docker run` with a similar command
+    line, and their names are not `tharel`."""
+    return comm == "tharel" and cmd[1:2] == ["serve"]
+
+
+def _tharel_procs():
+    for p in glob.glob("/proc/[0-9]*"):
+        comm = read(f"{p}/comm", "") or ""
+        if comm != "tharel":
+            continue
+        cmd = [c for c in (read(f"{p}/cmdline", "") or "").split("\x00") if c]
+        if _is_tharel(comm, cmd):
+            yield os.path.basename(p), cmd
+
+
+def tharel_from_cmd(cmd, pid="?"):
+    """Server entry for a Tharel command line. Its defaults are port 8000 and loopback.
+    The model is --name, else the model folder, which in a container is often just the
+    mount point; /v1/models has the served name once the server answers."""
+    flags = dict(_parse_cmdline_flags(cmd))
+    port = str(flags.get("--port") or "8000")
+    host = flags.get("--host")
+    if not isinstance(host, str) or host == "0.0.0.0":
+        host = "127.0.0.1"
+    elif ":" in host:                  # IPv6 needs brackets in a URL
+        host = "[::1]" if host == "::" else f"[{host}]"
+    model = flags.get("--name") or flags.get("--model")
+    return {"pid": str(pid), "port": port, "host": host, "flavor": "Tharel", "kind": "tharel",
+            "model_hint": os.path.basename(model.rstrip("/")) if isinstance(model, str) else ""}
+
+
+def discover_tharel_servers():
+    """Every Tharel server, from the process list. As for vLLM, a container's port is
+    the one inside it, which is the host's own under --network host."""
+    out, seen = [], set()
+    for pid, cmd in _tharel_procs():
+        srv = tharel_from_cmd(cmd, pid)
+        if srv["port"] not in seen:
+            seen.add(srv["port"])
+            out.append(srv)
+    return out
+
+
+def _tharel_proc_for_port(port):
+    for pid, cmd in _tharel_procs():
+        if tharel_from_cmd(cmd)["port"] == str(port):
+            return pid, cmd
+    return None, None
+
+
+def _tharel_api_key(pid):
+    """Tharel takes its key from THAREL_API_KEY only, never from the command line, so it
+    is read from the process's environment. None when there is none, and when the
+    process belongs to another user: then LLAMAGPUTOP_API_KEY is the way."""
+    for kv in (read(f"/proc/{pid}/environ", "") or "").split("\x00"):
+        name, sep, val = kv.partition("=")
+        if sep and name == "THAREL_API_KEY" and val:
+            return val
+    return None
+
+
+def tharel_saved_format(cmd, pid="?"):
+    """The weight format a Tharel server runs, for the time before /metrics says it:
+    --format, else the `quantization_config` of a folder that `tharel quantize` wrote,
+    else w8a8. The folder is the container's path, read through the process's own root.
+    None when its config.json cannot be read."""
+    flags = dict(_parse_cmdline_flags(cmd))
+    if isinstance(flags.get("--format"), str):
+        return flags["--format"]
+    model = flags.get("--model")
+    if not isinstance(model, str):
+        return None
+    path = os.path.join(model, "config.json")
+    roots = [f"/proc/{pid}/root{path}"] if str(pid).isdigit() and path.startswith("/") else []
+    for cand in roots + [path]:
+        try:
+            cfg = json.loads(read(cand, "") or "")
+        except ValueError:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        q = cfg.get("quantization_config")
+        if not q:
+            return "w8a8"
+        if isinstance(q, dict) and q.get("quant_method") == "tharel":
+            return q.get("format")
+        return None
+    return None
+
+
 _PROM_LINE = re.compile(r'^([A-Za-z_:][\w:]*)(?:\{(.*)\})?\s+(\S+)')
 _PROM_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
@@ -2031,14 +2126,16 @@ _API_KEY_TTL = 30.0
 
 
 def _cmd_for_port(port):
-    """The argv of the llama-server, vLLM or radiance server listening on `port`, or None."""
+    """The argv of the llama-server, vLLM, radiance or Tharel server listening on `port`,
+    or None."""
     for p in glob.glob("/proc/[0-9]*"):
         if (read(f"{p}/comm", "") or "") != "llama-server":
             continue
         cmd = [c for c in (read(f"{p}/cmdline", "") or "").split("\x00") if c]
         if cmd and _port_of(cmd) == str(port):
             return cmd
-    return _vllm_cmd_for_port(port) or _radiance_cmd_for_port(port)
+    return (_vllm_cmd_for_port(port) or _radiance_cmd_for_port(port)
+            or _tharel_proc_for_port(port)[1])
 
 
 def api_key_for(port):
@@ -2079,6 +2176,9 @@ def api_key_for(port):
                 lines = (read(val, "") or "").strip().splitlines()
                 key = lines[0].strip() if lines else None
                 break
+    if key is None and cmd and os.path.basename(cmd[0]) == "tharel":
+        pid, _cmd = _tharel_proc_for_port(port)
+        key = _tharel_api_key(pid) if pid else None
     # A miss is not cached: the process may simply not be up yet (a server
     # restarting), and pinning None for the TTL would make the probe hammer it
     # with unauthenticated 401s until the cache expired. Only a found key is
@@ -2113,8 +2213,26 @@ def llama_settings_from_cmdline(port=None):
         cmd = _radiance_cmd_for_port(port)
         if cmd:
             return settings_from_cmd(cmd, _RADIANCE_FLAG_GROUPS)
+        cmd = _tharel_proc_for_port(port)[1]
+        if cmd:
+            return settings_from_cmd(cmd, _THAREL_FLAG_GROUPS)
     return None
 
+
+# Tharel's `serve` options (src/main.rs), grouped the same way.
+_THAREL_FLAG_GROUPS = (
+    ("loading", (
+        ("model", ("--model",)), ("served-name", ("--name",)),
+        ("backend", ("--backend",)), ("format", ("--format",)),
+        ("device", ("--device",)), ("kernels", ("--kernels",)),
+    )),
+    ("cache", (
+        ("type", ("--cache",)), ("context", ("--context",)), ("cache-gib", ("--cache-gib",)),
+    )),
+    ("server", (
+        ("host", ("--host",)), ("port", ("--port",)),
+    )),
+)
 
 # vLLM's flags, grouped the same way and with the same rule: this is an ordering, not a
 # filter, and anything it does not name lands in "other".
@@ -2310,7 +2428,8 @@ def llama_processes():
         name = read(f"{p}/comm", "") or ""
         # vLLM is several processes: the `vllm` API server, `VLLM::EngineCore`, and one
         # `VLLM::Worker_TPn` per GPU, and it is the workers that hold the VRAM
-        if not (name.startswith("llama-") or name in ("vllm", "radiance") or name.startswith("VLLM::")):
+        if not (name.startswith("llama-") or name in ("vllm", "radiance", "tharel")
+                or name.startswith("VLLM::")):
             continue
         v = {"pid": os.path.basename(p), "name": name, "rss": 0, "model": "",
              "vram": 0, "gtt": 0, "read": False, "caps": [], "error": None, "gpu_accel": False,
@@ -2327,6 +2446,8 @@ def llama_processes():
         cmd = (read(f"{p}/cmdline", "") or "").split("\x00")
         if name == "vllm":
             v["model"] = vllm_from_cmd([c for c in cmd if c])["model_hint"]
+        elif name == "tharel":
+            v["model"] = tharel_from_cmd([c for c in cmd if c])["model_hint"]
         elif name == "radiance":
             # the pid, so a 2.0 server's configuration is read through its own /proc root
             v["model"] = radiance_from_cmd([c for c in cmd if c], os.path.basename(p))["model_hint"]
@@ -2912,6 +3033,14 @@ class VllmProbe(LlamaProbe):
         answered = o["ok"] + o["error"] + o["rejected"]
         return o, (o["ok"] / answered if failure_known and answered else None)
 
+    def _parse_metrics(self, raw):
+        """/metrics under vLLM's names, which is what sample() reads."""
+        return prom_parse(raw)
+
+    def _nothing_new(self, m, now):
+        """True if this read cannot say more than the last one, which then stands."""
+        return False
+
     def _cmdline(self):
         if self._cmd is None or time.monotonic() - self._cmd_at > self._CMD_TTL:
             self._cmd = _vllm_cmd_for_port(self.port) or []
@@ -2941,7 +3070,7 @@ class VllmProbe(LlamaProbe):
             return d
         self._fails = 0
         d["alive"] = True
-        m = self._m = prom_parse(raw)
+        m = self._m = self._parse_metrics(raw)
 
         def tot(name):
             rows = m.get(name)
@@ -2953,6 +3082,8 @@ class VllmProbe(LlamaProbe):
             d["metrics_off"] = True
             self.state = d
             return d
+        if self._nothing_new(m, now):
+            return self.state
         waiting = tot("vllm:num_requests_waiting")
         d["active"] = int(running)
         d["queued"] = int(waiting) if waiting is not None else None
@@ -3363,6 +3494,199 @@ class RadianceProbe(VllmProbe):
         return d
 
 
+class TharelProbe(VllmProbe):
+    """Reads Tharel, a Rust engine. Its `tharel_*` metrics say the same things as vLLM's
+    under other names, so they are renamed and everything VllmProbe computes applies.
+
+    * tharel_generated_tokens_total advances every engine step, so its slope is the live
+      generation rate. tharel_prompt_tokens_total advances when a request is accepted.
+    * The KV cache is counted in blocks of 32 tokens. Available blocks include those
+      that only the prefix cache holds, so "used" is what running requests hold.
+    * The times (first token, per token, prefill, request) are sums and counts, which
+      an older Tharel does not export: those fields are then dashes.
+    * The server listens before it loads the model and answers nothing until it has, so
+      a server that has never answered and times out is loading, not failing."""
+
+    _GEN_COUNTER = "vllm:generation_tokens_total"
+    # The longest a read without a new engine step is taken as "nothing new". A step of
+    # the CPU backend takes up to seconds, a GPU's milliseconds.
+    _STEP_WAIT = 5.0
+    _REJECT_COUNTERS = ("tharel_queue_full_total",)
+    _BLOCK = 32                            # tokens (BLOCK in src/model/qwen3.rs)
+    # vLLM's name for each of Tharel's
+    _NAMES = {
+        "tharel_running": "vllm:num_requests_running",
+        "tharel_waiting": "vllm:num_requests_waiting",
+        "tharel_generated_tokens_total": "vllm:generation_tokens_total",
+        "tharel_prompt_tokens_total": ("vllm:prompt_tokens_total",
+                                       "vllm:prefix_cache_queries_total",
+                                       "vllm:request_prompt_tokens_sum"),
+        "tharel_accepted_total": "vllm:request_prompt_tokens_count",
+        "tharel_reused_tokens_total": ("vllm:prompt_tokens_cached_total",
+                                       "vllm:prefix_cache_hits_total"),
+        "tharel_prefill_computed_tokens_total": "vllm:request_prefill_kv_computed_tokens_sum",
+        "tharel_prefill_seconds_sum": "vllm:request_prefill_time_seconds_sum",
+        "tharel_prefill_seconds_count": "vllm:request_prefill_time_seconds_count",
+        "tharel_time_to_first_token_seconds_sum": "vllm:time_to_first_token_seconds_sum",
+        "tharel_time_to_first_token_seconds_count": "vllm:time_to_first_token_seconds_count",
+        "tharel_time_per_output_token_seconds_sum":
+            "vllm:request_time_per_output_token_seconds_sum",
+        "tharel_time_per_output_token_seconds_count":
+            "vllm:request_time_per_output_token_seconds_count",
+        "tharel_request_seconds_sum": "vllm:e2e_request_latency_seconds_sum",
+        "tharel_request_seconds_count": "vllm:e2e_request_latency_seconds_count",
+    }
+
+    def __init__(self, port="8000", host="127.0.0.1"):
+        super().__init__(port, host)
+        self._answered = False             # it has answered at least once
+        self._auth = False                 # /metrics refused the key
+        self._tpot = None                  # per-token (sum, count) last tick
+        self._first = None                 # (computed, reused) at first tokens, last tick
+        self._reused = None                # recent reuse from those
+        self._step = None                  # (step seconds, steps) last tick
+        self.step_ms = None
+        self._seen = (None, 0.0)           # steps at the last read that counted, and when
+        self._info = {}                    # the labels of tharel_info
+        self._pid = None
+        self.server_pid = None             # the process this probe was made for
+
+    def _blank(self):
+        d = super()._blank()
+        d.update(loading=False, auth_failed=False, format=None, kv_type=None, backend=None,
+                 device=None, gpu_bus=None, refused=None, cancelled=None, step_ms=None,
+                 no_prefill_metric=False)
+        return d
+
+    def _cmdline(self):
+        if self._cmd is None or time.monotonic() - self._cmd_at > self._CMD_TTL:
+            self._pid, cmd = _tharel_proc_for_port(self.port)
+            self._cmd = cmd or []
+            self._cmd_at = time.monotonic()
+        return self._cmd
+
+    def _parse_metrics(self, raw):
+        self._auth = "invalid_api_key" in raw
+        m = prom_parse(raw)
+        if "tharel_running" not in m:
+            return m
+        for ours, theirs in self._NAMES.items():
+            if ours in m:
+                for name in ((theirs,) if isinstance(theirs, str) else theirs):
+                    m[name] = m[ours]
+        total, free = m.get("tharel_total_blocks"), m.get("tharel_available_blocks")
+        if total and free and total[0][1] > 0:
+            m["vllm:kv_cache_usage_perc"] = [({}, 1.0 - free[0][1] / total[0][1])]
+            m["vllm:cache_config_info"] = [
+                ({"kv_cache_size_tokens": str(int(total[0][1]) * self._BLOCK)}, 1.0)]
+        outcomes = [({"finished_reason": why}, v) for name, why in
+                    (("tharel_finished_total", "stop"), ("tharel_cancelled_total", "abort"))
+                    for _, v in m.get(name) or ()]
+        if outcomes:
+            m["vllm:request_success_total"] = outcomes
+        return m
+
+    def _nothing_new(self, m, now):
+        """Tharel's counters and gauges move when a step ends. A read between two steps
+        of a busy server would show no new token, which the base class takes for a
+        prefill: with steps longer than the refresh there was never a live rate."""
+        steps = sum(v for _, v in m.get("tharel_steps_total") or ())
+        busy = any(v > 0 for _, v in m.get("tharel_running") or ())
+        if (busy and self.state.get("alive") and not self.state.get("stale")
+                and steps == self._seen[0] and now - self._seen[1] < self._STEP_WAIT):
+            return True
+        self._seen = (steps, now)
+        return False
+
+    def _backoff(self):
+        s = super()._backoff()
+        if not self._answered:
+            s["loading"], s["phase"] = True, "loading"
+        return s
+
+    def sample(self):
+        d = super().sample()
+        if d.get("loading"):
+            # inside the retry wait, the base class names the wait instead
+            d["phase"] = "loading"
+        cmd = self._cmdline()
+        flags = dict(_parse_cmdline_flags(cmd))
+        d["auth_failed"] = self._auth and bool(d.get("metrics_off"))
+        try:
+            self.ctx = self.ctx or int(flags.get("--context"))
+        except (TypeError, ValueError):
+            pass
+        d["ctx"] = self.ctx
+        # what the command line says, until the server says it itself
+        d["backend"] = self._info.get("backend") or flags.get("--backend") or ("cpu" if cmd else None)
+        d["kv_type"] = self._info.get("cache") or flags.get("--cache")
+        d["format"] = self._info.get("format") or (
+            tharel_saved_format(cmd, self._pid) if cmd else None)
+        if d["backend"] == "hip":
+            d["device"] = self._info.get("device") or flags.get("--device") or "0"
+        d["gpu_bus"] = self._info.get("bus")
+        if not d.get("alive") or d.get("stale") or d.get("metrics_off"):
+            self.state = d
+            return d
+        self._answered = True
+        m = self._m
+        info = m.get("tharel_info")
+        if info:
+            self._info = info[0][0]
+            d["backend"] = self._info.get("backend") or d["backend"]
+            d["kv_type"] = self._info.get("cache")
+            d["format"] = self._info.get("format")
+            d["device"] = self._info.get("device")
+            d["gpu_bus"] = self._info.get("bus")
+
+        def tot(name):
+            rows = m.get(name)
+            return sum(v for _, v in rows) if rows else None
+
+        for key, name in (("refused", "tharel_refused_total"), ("cancelled", "tharel_cancelled_total")):
+            v = tot(name)
+            d[key] = None if v is None else int(v)
+        # the share of hits: an evicted request that starts again counts its hits again
+        if d.get("reuse") is not None:
+            d["reuse"] = min(1.0, d["reuse"])
+        d["no_prefill_metric"] = tot("tharel_prefill_seconds_count") is None
+        # ---- the rate and reuse of the requests that just ended or got a first token
+        pair = (tot("tharel_time_per_output_token_seconds_sum"),
+                tot("tharel_time_per_output_token_seconds_count"))
+        if None not in pair:
+            if pair[1] and pair[0] > 0:
+                d["tg_life"] = pair[1] / pair[0]
+            if self._tpot and pair[1] > self._tpot[1] and pair[0] > self._tpot[0]:
+                self.tg_last = (pair[1] - self._tpot[1]) / (pair[0] - self._tpot[0])
+                d["tg_last"] = self.tg_last
+            self._tpot = pair
+        first = (tot("tharel_prefill_computed_tokens_total"),
+                 tot("tharel_prefill_reused_tokens_total"))
+        if None not in first:
+            # reused_tokens_total moves a step later than prompt_tokens_total, so the
+            # base class would read a fresh prompt as one with no hits. These two move
+            # together, when a request gets its first token.
+            if self._first and first[0] >= self._first[0] and first[1] >= self._first[1]:
+                computed, reused = first[0] - self._first[0], first[1] - self._first[1]
+                if computed + reused > 0:
+                    self._reused = {"frac": reused / (computed + reused),
+                                    "tokens": int(computed + reused), "at": time.time()}
+            self._first = first
+            self.reuse_recent = d["reuse_recent"] = self._reused
+        # ---- mean engine step, all steps
+        ss, sn = tot("tharel_step_seconds_total"), tot("tharel_steps_total")
+        if ss is not None and sn:
+            if self._step and sn > self._step[1] and ss >= self._step[0]:
+                self.step_ms = 1000.0 * (ss - self._step[0]) / (sn - self._step[1])
+            elif self.step_ms is None or (self._step and sn < self._step[1]):
+                self.step_ms = 1000.0 * ss / sn
+            self._step = (ss, sn)
+        d["step_ms"] = self.step_ms
+        d["spec_type"] = d["spec_head"] = d["spec_nmax"] = None
+        self.state = d
+        return d
+
+
 def sample_llama_fleet(explicit_port=None):
     """Sample every running llama-server at once. A probe is kept per port and reused
     between ticks (so its rolling rate survives), created when a server appears and
@@ -3391,10 +3715,16 @@ def sample_llama_fleet(explicit_port=None):
     for srv in servers:
         port = srv["port"]
         active.add(port)
-        cls = {"vllm": VllmProbe, "radiance": RadianceProbe}.get(srv.get("kind"), LlamaProbe)
+        cls = {"vllm": VllmProbe, "radiance": RadianceProbe,
+               "tharel": TharelProbe}.get(srv.get("kind"), LlamaProbe)
         pr = _probes.get(port)
-        if pr is None or type(pr) is not cls:
+        # A Tharel restarted on its port is a new server: it must read as loading, and
+        # keep no rate of the old one. It can restart between two ticks.
+        restarted = cls is TharelProbe and pr is not None and pr.server_pid != srv["pid"]
+        if pr is None or type(pr) is not cls or restarted:
             pr = _probes[port] = cls(port, srv["host"])
+            if cls is TharelProbe:
+                pr.server_pid = srv["pid"]
         todo.append((srv, pr))
     # Probe every server at once. Read one after another, a single server that has
     # stopped answering costs every other server its own timeout: one silent server
@@ -3441,21 +3771,22 @@ def endpoint_row(d):
     saved. Every figure keeps the contract: None where nothing measured it, with `why`
     saying so, and a real zero where one was measured.
 
-    Scopes differ by engine and are reported in the row. vLLM and radiance keep lifetime
-    counters, so their latency average and cache share are since the server started;
+    Scopes differ by engine and are reported in the row. vLLM, radiance and Tharel keep
+    lifetime counters, so their latency average and cache share are since the server started;
     llama.cpp has neither a latency histogram nor a request-outcome counter, so its
     latency is over the requests this process watched finish and it has no response rate.
     The speed avg/max are over this model's generating ticks (or completed prefills) in
     the recorded history, the same series the server panel's median is drawn from."""
     port = d.get("port")
-    health = ("offline" if not d.get("alive") else "no answer" if d.get("stale")
-              else "no metrics" if d.get("metrics_off") else "healthy")
+    health = ("loading" if d.get("loading") else "offline" if not d.get("alive")
+              else "no answer" if d.get("stale") else "no metrics" if d.get("metrics_off")
+              else "healthy")
     _lo, tg_avg, tg_max = _extremes(f"tg_gen@{port}")
     _lo, pp_avg, pp_max = _extremes(f"pp_gen@{port}")
     live = d.get("alive") and not d.get("stale")
     tg_live = d.get("tg") if live else None
     pp_live = d.get("pp") if live else None
-    lifetime = d.get("flavor") in ("vLLM", "radiance")
+    lifetime = d.get("flavor") in ("vLLM", "radiance", "Tharel")
     pt, ct = d.get("prompt_total"), d.get("cached_total")
     if lifetime:
         cache_avg = min(1.0, ct / pt) if pt and ct is not None else d.get("reuse")
@@ -4324,8 +4655,15 @@ def _ctx_text(d):
 
 def _why(d, which):
     """Why a speed is unavailable, a dash with no reason just moves the puzzle."""
+    if d.get("loading"):
+        return "server is loading"
     if d.get("stale"):
         return "server did not answer"
+    if d.get("auth_failed"):
+        return "API key refused; set LLAMAGPUTOP_API_KEY"
+    if which == "pp" and d.get("flavor") == "Tharel" and not d.get("metrics_off"):
+        return ("this Tharel exports no prefill time" if d.get("no_prefill_metric")
+                else "idle; Tharel reports prefill at the first token")
     if d.get("slots_off"):
         return "slots endpoint off"
     if which == "pp" and d.get("flavor") == "vLLM" and not d.get("metrics_off"):
@@ -4398,6 +4736,10 @@ def _llama_rows(d, width):
         speed.append([("session ", DIM),
                       (f"{_n(d.get('pp_life'))}/{_n(d.get('tg_life'), 1)}", 0),
                       (" t/s avg", DIM)])
+    elif d.get("metrics_off") and d.get("flavor") == "Tharel":
+        speed.append([("metrics off", WARN),
+                      (" — " + (_why(d, "tg") if d.get("auth_failed")
+                                else "/metrics has no tharel_* counters"), DIM)])
     elif d.get("metrics_off"):
         speed.append([("metrics off", WARN),
                       (" — vLLM exports no vllm:* counters (--disable-log-stats?)"
@@ -4475,6 +4817,18 @@ def _llama_rows(d, width):
             eng.append([("pcie ", DIM), (f"{lk['h2d_gbs']:.2f}", 0), (" GB/s h2d", DIM)])
         if d.get("kv_held"):
             eng.append([("held ", DIM), (f"{_n(d['kv_held'])} tok", 0), (" for next turn", DIM)])
+        rows += _flow(eng, inner)
+    if d.get("flavor") == "Tharel":
+        card = f"{d.get('backend') or '—'}"
+        if d.get("device") is not None:
+            card += f" {d['device']}" + (f" at {d['gpu_bus']}" if d.get("gpu_bus") else "")
+        eng = [[("engine   ", DIM), (str(d.get("format") or "—"), OK)],
+               [("kv ", DIM), (str(d.get("kv_type") or "—"), 0)],
+               [("on ", DIM), (card, 0)],
+               [("refused ", DIM), (_n(d.get("refused")), WARN if d.get("refused") else 0)],
+               [("cancelled ", DIM), (_n(d.get("cancelled")), 0)]]
+        if d.get("step_ms") is not None:
+            eng.append([("step ", DIM), (f"{d['step_ms']:.1f} ms", 0), (" mean", DIM)])
         rows += _flow(eng, inner)
     w = d.get("power_w") or 0
     _tg = d.get("tg") or 0
@@ -4593,6 +4947,19 @@ def _interval():
     return _RATES[_rate[0]]
 
 
+def _tharel_power(d, gpus_data):
+    """Watts of the one card a Tharel server runs on, found by the PCI address it reports.
+    None, a dash, where that is not known: on the CPU no card is its own, and without an
+    address only a machine with one card leaves no doubt."""
+    if d.get("backend") != "hip":
+        return None
+    bus = (d.get("gpu_bus") or "").lower()
+    cards = ([s for s in gpus_data if (s.get("pci_addr") or "").lower() == bus] if bus
+             else gpus_data if len(gpus_data) == 1 else [])
+    watts = [s["power"] for s in cards if s.get("power") is not None]
+    return sum(watts) if watts else None
+
+
 def _collect(gpus, explicit_port=None, lfeed=None):
     gpus_data = [g.sample() for g in gpus]
     for g, s in zip(gpus, gpus_data):
@@ -4646,6 +5013,8 @@ def _collect(gpus, explicit_port=None, lfeed=None):
         if _devs and not _gp:                 # -dev set but unmappable (no vulkaninfo) → all cards
             _gp = gpus_data
         d["power_w"] = sum((s.get("power") or 0) for s in _gp)
+        if d.get("flavor") == "Tharel":
+            d["power_w"] = _tharel_power(d, gpus_data)
         cfgs[port] = llama_settings_from_cmdline(port) if d.get("alive") else None
         # each server's speed histories are tied to its model: reset on a swap
         model = d.get("model") or ""
@@ -4907,7 +5276,7 @@ def main():
         print("Honors NO_COLOR. No dependencies beyond the Python standard library;")
         print("optional helpers used when present: lspci, intel_gpu_top, nvtop, nvidia-smi.")
         print("LLAMAGPUTOP_VLLM=host:port[,...] adds vLLM servers discovery cannot reach.")
-        print("radiance servers are found from the process list like vLLM and llama.cpp.")
+        print("radiance and Tharel servers are found from the process list like the others.")
         return
     port = next((a for a in argv if a.isdigit()), None)
     gpus, feeds = discover_gpus()

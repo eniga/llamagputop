@@ -953,7 +953,8 @@ const SRV_SHOWN = ['port','pid','flavor','alive','stale','phase','model','pp','t
   'run','prun','reuse_recent','ingest','ttft_avg','tpot_avg','e2e_avg','prompt_avg',
   'answer_avg','gen_total','prompt_total','req_total',
   'spec_pos','tok_step','step_ms','engine_version','uptime_s','experts','link','kv_held',
-  'linear_reuse','prefix_evictions','rows_unspec'];
+  'linear_reuse','prefix_evictions','rows_unspec','loading','auth_failed','format','kv_type',
+  'backend','device','gpu_bus','refused','cancelled','no_prefill_metric'];
 
 function srvLive(d){
   const state = !d.alive ? 'off' : d.stale ? 'busy'
@@ -1043,10 +1044,23 @@ function radianceRows(d){
     ${d.prefix_evictions ? row('prefix evictions', `<span class="warn">${nk(d.prefix_evictions)}</span>`) : ''}`;
 }
 
+// Tharel: the vLLM panel, plus what says how this server is run and what it turned away.
+function tharelRows(d){
+  const card = d.backend === 'hip'
+    ? `GPU ${E(d.device ?? '—')}${d.gpu_bus ? ' · ' + E(d.gpu_bus) : ''}` : E(d.backend || '—');
+  return `
+    <div class="g">Tharel engine</div>
+    ${row('format · KV cache', `${E(d.format || '—')} · ${E(d.kv_type || '—')}`)}
+    ${row('runs on', card)}
+    ${row('refused · cancelled', `${nk(d.refused)} · ${nk(d.cancelled)}`)}
+    ${row('engine step', d.step_ms == null ? '—' : `<b>${n(d.step_ms, 1)}</b> ms mean`)}`;
+}
+
 function srvVllm(d){
   const state = !d.alive ? 'off' : d.stale ? 'busy'
     : (d.phase === 'generating' || d.phase === 'prefill') ? 'busy' : 'on';
-  const pill = !d.alive ? `<span class="pill off">offline</span>`
+  const pill = d.loading ? `<span class="pill busy">loading</span>`
+    : !d.alive ? `<span class="pill off">offline</span>`
     : d.stale ? `<span class="pill busy">no answer</span>`
     : `<span class="pill ${state === 'busy' ? 'busy' : 'on'}">${E(d.phase || 'idle')}</span>`;
   const r = d.run, p = d.prun, rr = d.reuse_recent;
@@ -1059,7 +1073,9 @@ function srvVllm(d){
     : `peak <b class="acc">${nk(p.p_peak)}</b> · avg <b>${nk(p.p_avg)}</b> tok/s · ` +
       `${nk(p.p_tok)} tok in ${n(p.p_time, 1)} s${liveTag(p)}`;
   const kvTxt = d.kv_used && d.kv_cap ? ` · ${nk(d.kv_used)} / ${nk(d.kv_cap)} tokens` : '';
-  const genNow = d.tg !== null && d.tg !== undefined ? n(d.tg, 1) : '0.0';
+  // a Tharel that is loading, silent or closed to us has no rate, not a rate of zero
+  const genNow = d.tg !== null && d.tg !== undefined ? n(d.tg, 1)
+    : d.flavor === 'Tharel' && (!d.alive || d.stale || d.metrics_off) ? '—' : '0.0';
   const rad = d.flavor === 'radiance';
   const ppLast = rad && d.pp != null ? nk(d.pp)
     : d.pp_last !== null && d.pp_last !== undefined ? nk(d.pp_last) : '—';
@@ -1082,7 +1098,9 @@ function srvVllm(d){
     ${row('draft accepted', d.spec_pct == null ? '—'
         : `${n(d.spec_pct, 1)}%${d.spec_type ? ' · ' + E(d.spec_type) : ''}${d.spec_nmax ? ' · n ' + n(d.spec_nmax) : ''}`)}
     ${d.preemptions ? row('preemptions', `<span class="warn">${n(d.preemptions)}</span>`) : ''}
-    ${d.metrics_off ? row('metrics endpoint', '<span class="warn">off</span>') : ''}
+    ${d.metrics_off ? row('metrics endpoint', d.auth_failed
+        ? '<span class="warn">API key refused; set LLAMAGPUTOP_API_KEY</span>'
+        : '<span class="warn">off</span>') : ''}
     <div class="adv">
     ${row('cache reuse', rr ? `<b class="ok">${n(rr.frac * 100, 1)}%</b> of ${nk(rr.tokens)} prompt tokens · ${ago(rr.at)}`
                             : '<span class="dim">—</span>')}
@@ -1095,6 +1113,7 @@ function srvVllm(d){
     ${d.kv_series && d.kv_series.length > 1
       ? spark(d.kv_series, 'var(--warn)', 100) + `<div class="lbl"><span>KV %</span><b></b></div>` : ''}
     ${rad ? radianceRows(d) : ''}
+    ${d.flavor === 'Tharel' ? tharelRows(d) : ''}
     </div>`;
 }
 
@@ -1178,7 +1197,7 @@ function epRate(live, last, avg, max, dec){
 }
 function endpointTable(eps){
   if (!eps || !eps.length) return '<div class="empty">No inference servers found.</div>';
-  const hcol = {healthy: 'var(--ok)', 'no answer': 'var(--warn)', 'no metrics': 'var(--warn)', offline: 'var(--crit)'};
+  const hcol = {healthy: 'var(--ok)', loading: 'var(--warn)', 'no answer': 'var(--warn)', 'no metrics': 'var(--warn)', offline: 'var(--crit)'};
   const rows = eps.map(e => {
     const o = e.outcomes || {};
     const rate = e.resp_rate == null
@@ -1215,7 +1234,7 @@ function endpointTable(eps){
 }
 
 function procTable(ps){
-  if (!ps || !ps.length) return '<div class="empty">No llama.cpp, vLLM or radiance processes detected.</div>';
+  if (!ps || !ps.length) return '<div class="empty">No llama.cpp, vLLM, radiance or Tharel processes detected.</div>';
   return `<div class="card"><div class="wrap"><table>
     <tr><th>pid</th><th>name</th><th>model</th><th>RSS MiB</th><th>VRAM MiB</th>
         <th>GTT</th><th>GPU</th><th>source</th><th>note</th></tr>` +
@@ -1334,7 +1353,7 @@ function render(s){
   // the header already carries total power and session energy for the Basic view
   mount('g-sys', 'disk', diskLive(s.disks), '', seen, true);
   mount('g-sys', 'pwr', powerLive(s), '', seen, true);
-  (s.llamas || []).forEach(d => mount('g-srv', 'srv' + d.port, (d.flavor === 'vLLM' || d.flavor === 'radiance') ? srvVllm(d) : srvLive(d), srvExtra(d), seen));
+  (s.llamas || []).forEach(d => mount('g-srv', 'srv' + d.port, (d.flavor === 'vLLM' || d.flavor === 'radiance' || d.flavor === 'Tharel') ? srvVllm(d) : srvLive(d), srvExtra(d), seen));
   prune(seen);
 
   paint($('g-kpi'), kpiStrip(s));

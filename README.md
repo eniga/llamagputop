@@ -1,7 +1,7 @@
 # llamagputop
 
 A monitor for Linux machines that serve local LLMs. It finds every inference server on the box
-(**llama.cpp**, **vLLM** and **radiance**) and every GPU, drive and power meter, and shows them
+(**llama.cpp**, **vLLM**, **radiance** and **Tharel**) and every GPU, drive and power meter, and shows them
 side by side. You see whether each server is answering, how fast it generates and prefills, how
 full its KV cache is, how much of each prompt its cache saves, and what the hardware under it
 is doing.
@@ -107,16 +107,16 @@ so a new metric appears on the page without a dashboard change.
 | **Prompt-cache hit** | Cached share of the most recent prompts | Average since the server started |
 
 The health pill reads `healthy`, `no metrics` (the server answers but exports no counters),
-`no answer` (the probe is backing off after a timeout) or `offline`.
+`no answer` (the probe is backing off after a timeout), `loading` (a Tharel that has not answered yet) or `offline`.
 
 What each figure is built from depends on what the engine exports:
 
-| | llama.cpp | vLLM | radiance |
-|---|---|---|---|
-| Response rate | None. llama.cpp exports no request outcomes. | `vllm:request_success_total` by `finished_reason`: `error` counts as a failure. A build without an `error` reason has no rate. | The same, plus `radiance:http_admission_rejected_total` as failures |
-| Latency average | Prompt plus predicted seconds per finished request, over the requests this process watched (counted only when one slot was working). Queue time is not included. | Lifetime mean of `vllm:e2e_request_latency_seconds` | Same as vLLM |
-| Latency peak | The slowest request seen | The slowest per-refresh mean. With one request finishing per refresh, that is the request itself. | Same as vLLM |
-| Cache hit | `prompt_tokens_cached_total` against new prompt tokens | `vllm:prompt_tokens_cached_total` ÷ `vllm:prompt_tokens_total` | `radiance:attn_cached_tokens_total` ÷ `vllm:prompt_tokens_total` |
+| | llama.cpp | vLLM | radiance | Tharel |
+|---|---|---|---|---|
+| Response rate | None. llama.cpp exports no request outcomes. | `vllm:request_success_total` by `finished_reason`: `error` counts as a failure. A build without an `error` reason has no rate. | The same, plus `radiance:http_admission_rejected_total` as failures | Finished against `tharel_queue_full_total`. Other refusals (a prompt too long, bad values) are the client's and are not held against it. An older Tharel has no rate. |
+| Latency average | Prompt plus predicted seconds per finished request, over the requests this process watched (counted only when one slot was working). Queue time is not included. | Lifetime mean of `vllm:e2e_request_latency_seconds` | Same as vLLM | Lifetime mean of `tharel_request_seconds`, finished requests |
+| Latency peak | The slowest request seen | The slowest per-refresh mean. With one request finishing per refresh, that is the request itself. | Same as vLLM | Same as vLLM |
+| Cache hit | `prompt_tokens_cached_total` against new prompt tokens | `vllm:prompt_tokens_cached_total` ÷ `vllm:prompt_tokens_total` | `radiance:attn_cached_tokens_total` ÷ `vllm:prompt_tokens_total` | `tharel_reused_tokens_total` ÷ `tharel_prompt_tokens_total`, at most 100% |
 
 Client cancels (`finished_reason="abort"`, such as a stop button or a closed tab) are counted
 and shown on hover, but they are not held against the server. When nothing measured a figure,
@@ -126,28 +126,34 @@ its cell shows a dash and hovering it says why.
 
 Servers are found by scanning `/proc` for their processes. The port comes from each server's
 command line, each server gets its own panel, and a panel's speed history resets when its
-model changes. Each server's API key is read from its own command line, so authenticated
-servers need no setup. A radiance 2 server is started with a YAML file instead of flags
+model changes. Each server's API key is read from its own command line (Tharel: from its
+`THAREL_API_KEY` environment variable), so authenticated servers need no setup. A radiance 2 server is started with a YAML file instead of flags
 (`radiance --config ...`); its port, models and settings are read from that file through the
 process's own `/proc/<pid>/root`, and its key from the environment variable the file names
 (`server.api-key-env`).
 
-| | llama.cpp | vLLM | radiance |
-|---|---|---|---|
-| Found by | `llama-server` process. Routers (`--models-dir`/`--models-preset`) are skipped and their per-model children probed. | `vllm` or a python process running `vllm serve` | `radiance` process with `--model` (1.x) or `--config` (2.0); its `docker-init` wrapper is skipped |
-| Reads | `/metrics`, `/slots`, `/props` | `/metrics` (no auth), `/v1/models` | `/metrics`, `/stats`, `/v1/models` (all need the key); on 2.0 also `/health` for the resident model, and `/stats?model=` |
-| Live decode | Slope of the busy slots' progress in `/slots`, because `/metrics` moves only when a request ends | Slope of `vllm:generation_tokens_total` | Slope of `radiance:decode_tokens_total`, because the vLLM-compatible counter moves only when a request ends |
-| Prefill | Live, then `last` | The last completed request, from histograms. The prompt counter jumps once per request, so no live rate exists. | Live from the engine's gauge during prefill, then `last`. The gauge isn't read while idle, because it decays. |
-| KV cache | Summed over every slot | Fraction of the shared pool, in tokens | Pool and use from `/stats` |
-| Context line | `ctx N/slot · total (k slots)` | `ctx N/request · pool P tok · S seqs max` | Same as vLLM, with ctx from `--max-model-len` (2.0: the entry's `max-model-len`). A 2.0 panel follows whichever model is resident and resets when it swaps. |
-| Speculative | Draft head, acceptance, tokens/step, per position | Method and head from `--speculative-config`, per-position acceptance | Adds expected tokens per drafting step, computed from per-position acceptance |
-| Extras | TTFT from server counters, slot occupancy | Runs, prefix-cache reuse, ingest, preemptions, reasoning parser, TTFT/TPOT/e2e | Decode step time, experts held in VRAM with promotions/demotions, engine PCIe traffic, KV held for the next turn, linear-state reuse, version, uptime |
+| | llama.cpp | vLLM | radiance | Tharel |
+|---|---|---|---|---|
+| Found by | `llama-server` process. Routers (`--models-dir`/`--models-preset`) are skipped and their per-model children probed. | `vllm` or a python process running `vllm serve` | `radiance` process with `--model` (1.x) or `--config` (2.0); its `docker-init` wrapper is skipped | `tharel` process running `serve`; `eval` and the benchmarks are not servers |
+| Reads | `/metrics`, `/slots`, `/props` | `/metrics` (no auth), `/v1/models` | `/metrics`, `/stats`, `/v1/models` (all need the key); on 2.0 also `/health` for the resident model, and `/stats?model=` | `/metrics`, `/v1/models` |
+| Live decode | Slope of the busy slots' progress in `/slots`, because `/metrics` moves only when a request ends | Slope of `vllm:generation_tokens_total` | Slope of `radiance:decode_tokens_total`, because the vLLM-compatible counter moves only when a request ends | Slope of `tharel_generated_tokens_total`. A read between two engine steps is skipped, so a step longer than the refresh still gives a rate. |
+| Prefill | Live, then `last` | The last completed request, from histograms. The prompt counter jumps once per request, so no live rate exists. | Live from the engine's gauge during prefill, then `last`. The gauge isn't read while idle, because it decays. | The requests that got their first token, from `tharel_prefill_*` |
+| KV cache | Summed over every slot | Fraction of the shared pool, in tokens | Pool and use from `/stats` | Blocks of 32 tokens in use; blocks only the prefix cache holds count as free |
+| Context line | `ctx N/slot · total (k slots)` | `ctx N/request · pool P tok · S seqs max` | Same as vLLM, with ctx from `--max-model-len` (2.0: the entry's `max-model-len`). A 2.0 panel follows whichever model is resident and resets when it swaps. | `ctx N/request · pool P tok` |
+| Speculative | Draft head, acceptance, tokens/step, per position | Method and head from `--speculative-config`, per-position acceptance | Adds expected tokens per drafting step, computed from per-position acceptance | None |
+| Extras | TTFT from server counters, slot occupancy | Runs, prefix-cache reuse, ingest, preemptions, reasoning parser, TTFT/TPOT/e2e | Decode step time, experts held in VRAM with promotions/demotions, engine PCIe traffic, KV held for the next turn, linear-state reuse, version, uptime | Format, KV cache type, card, refused and cancelled requests, mean engine step, TTFT/TPOT/e2e |
 
-vLLM and radiance panels are organised around **runs**: a run is a stretch of refreshes with work
+vLLM, radiance and Tharel panels are organised around **runs**: a run is a stretch of refreshes with work
 in it. A run panel shows decode peak, average, duration and tokens for the live or last run, and
 prefill for the requests completed during it.
 
-Rules shared by all three engines:
+A Tharel server answers nothing while it loads its model, so until its first answer it reads
+`loading`. Its power is that of the one card it reports (`tharel_info`); on the CPU, or where
+the card is not known, it is a dash. A Tharel from before these metrics shows a dash for the
+times, the prefill speed, the response rate and, with more than one card, the power. The
+definitions of the metrics are in Tharel's `docs/METRICS.md`.
+
+Rules shared by all four engines:
 
 - **A speed is live only while a request runs.** When it finishes, the panel keeps the rate it
   ran at and labels it `last`.
@@ -159,7 +165,7 @@ Rules shared by all three engines:
   fixed list, so flags added by newer engine versions appear without code changes. API keys are
   masked. Sampler values are labelled as server defaults, since a request's own settings
   override them.
-- **On vLLM and radiance, judge fullness from the KV bar.** These engines reserve their KV pool
+- **On vLLM, radiance and Tharel, judge fullness from the KV bar.** These engines reserve their KV pool
   at startup, so VRAM sits near 100% even when nothing runs. That memory really is unavailable
   to anything else, so the VRAM bar counts it as used.
 - **Each probe runs on its own thread.** A server that stops answering doesn't slow the others.
@@ -169,7 +175,7 @@ To reach a server that discovery can't see:
 
 ```bash
 LLAMAGPUTOP_VLLM=host:port[,host:port]   # vLLM elsewhere, or a container whose host port differs from its internal one
-LLAMAGPUTOP_API_KEY=...                   # key for a server whose command line can't be read
+LLAMAGPUTOP_API_KEY=...                   # key for a server whose command line or environment can't be read
 ```
 
 ## Hardware
@@ -331,6 +337,7 @@ subpath, because the page loads its assets from `/`.
  │ _LlamaFeed thread → sample_llama_fleet()                       │
  │   discover_llama_servers() → LlamaProbe                        │
  │                              └─ VllmProbe ─ RadianceProbe      │
+ │                                           └─ TharelProbe       │
  │ _collect()  ← the one collection seam, records the history     │
  │ endpoint_row()  one server sample → one endpoints-table row    │
  └───────────────┬────────────────────────────────┬───────────────┘
@@ -350,7 +357,8 @@ vendor process.
 The probe classes follow the engines. `VllmProbe` extends `LlamaProbe`, and `RadianceProbe`
 extends `VllmProbe`, because radiance exports vLLM's metric names and histograms. Each subclass
 overrides only what its engine measures differently, down to a class attribute naming a
-counter (`_GEN_COUNTER`, `_CACHED_COUNTER`, `_REJECT_COUNTERS`).
+counter (`_GEN_COUNTER`, `_CACHED_COUNTER`, `_REJECT_COUNTERS`). `TharelProbe` renames
+Tharel's metrics to vLLM's names and adds what only Tharel has.
 
 ## Tests
 
@@ -358,7 +366,7 @@ counter (`_GEN_COUNTER`, `_CACHED_COUNTER`, `_REJECT_COUNTERS`).
 python3 -m unittest discover -s tests
 ```
 
-There are 169 tests. They use only the standard library and need no particular hardware or
+There are 202 tests. They use only the standard library and need no particular hardware or
 network: every reader runs against a temporary directory standing in for sysfs, or against a
 stub feed or scripted HTTP responses with a fake clock. Most come in pairs: one proves that a
 missing reading shows as a dash, and the other proves that a real zero (a parked fan, an idle
@@ -374,14 +382,14 @@ in place of a made-up number) and has since grown well past it:
 
 | Area | Upstream 1.0.7.0 | Now |
 |---|---|---|
-| Inference engines | llama.cpp | llama.cpp, vLLM and radiance, each with its own probe and panel; llama.cpp routers are skipped |
+| Inference engines | llama.cpp | llama.cpp, vLLM, radiance and Tharel, each with its own probe and panel; llama.cpp routers are skipped |
 | Front ends | Terminal UI | Terminal UI, plus a web dashboard with an endpoints table, headline tiles, Basic/Advanced and light/dark views, a JSON API and a systemd unit |
 | Authentication | None | Each server's API key read from its command line, or from `LLAMAGPUTOP_API_KEY` |
 | AMD | One power read per refresh; edge/junction/mem, VRM gfx/soc | 10 Hz power averaging, memory regulator temperature, labelled headline sensor, fan % of `fan1_max` |
 | PCIe | Root-port link in the TUI | The same link in both views, virtual root ports flagged, firmware link width, live rx/tx |
 | Storage | None | Per-drive I/O, IOPS, busy % and temperature, with filesystems mapped to their drives |
 | Temperatures | Three fixed colours | A continuous green → amber → red scale per sensor |
-| Tests | 76 | 169 |
+| Tests | 76 | 202 |
 
 Every change is listed in [CHANGELOG.md](CHANGELOG.md).
 
