@@ -28,6 +28,7 @@ every "this field is empty" assertion pass for the wrong reason.
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -1845,6 +1846,261 @@ class EndpointFigures(Base):
         self.assertIsNone(row["tg"])
         self.assertEqual(row["health"], "no answer")
 
+
+def tharel_metrics(running=0, waiting=0, free=100, total=100, accepted=0, finished=0,
+                   cancelled=0, refused=0, full=0, prompt=0, reused=0, gen=0, steps=0,
+                   step_s=0.0, times=None, info=True):
+    """/metrics of a Tharel server, in the form src/api.rs writes it. `times` is None
+    for an older Tharel, else {name: (sum, count)} with a missing name at (0, 0)."""
+    plain = [("accepted_total", accepted), ("refused_total", refused),
+             ("finished_total", finished), ("cancelled_total", cancelled),
+             ("prompt_tokens_total", prompt), ("reused_tokens_total", reused),
+             ("generated_tokens_total", gen), ("steps_total", steps), ("running", running),
+             ("waiting", waiting), ("available_blocks", free), ("total_blocks", total),
+             ("step_seconds_total", step_s)]
+    out = [f"# TYPE tharel_{n} gauge\ntharel_{n} {v}" for n, v in plain]
+    if times is not None:
+        out += [f"tharel_queue_full_total {full}",
+                f"tharel_prefill_computed_tokens_total {times.get('computed', 0)}",
+                f"tharel_prefill_reused_tokens_total {times.get('reused', 0)}"]
+        for name in ("time_to_first_token", "time_per_output_token", "prefill", "request"):
+            s, c = times.get(name, (0, 0))
+            out += [f"tharel_{name}_seconds_sum {s}", f"tharel_{name}_seconds_count {c}"]
+        if info:
+            out.append('tharel_info{model="m",format="w8a8",cache="i8",backend="hip",'
+                       'device="1",bus="0000:47:00.0"} 1')
+    return "\n".join(out) + "\n"
+
+
+class TharelCommandLine(Base):
+    CMD = ["/w/target/release/tharel", "serve", "--backend", "hip", "--device", "1",
+           "--model", "/m", "--name", "Qwen3-8B", "--cache", "i8", "--port", "8123",
+           "--host", "0.0.0.0"]
+
+    def test_port_host_name_and_defaults(self):
+        srv = lgt.tharel_from_cmd(self.CMD, "7")
+        self.assertEqual((srv["port"], srv["host"], srv["model_hint"], srv["flavor"], srv["kind"]),
+                         ("8123", "127.0.0.1", "Qwen3-8B", "Tharel", "tharel"))
+        srv = lgt.tharel_from_cmd(["tharel", "serve", "--model", "/models/Qwen3-0.6B/"])
+        self.assertEqual((srv["port"], srv["host"], srv["model_hint"]),
+                         ("8000", "127.0.0.1", "Qwen3-0.6B"))
+        self.assertEqual(lgt.tharel_from_cmd(["tharel", "serve", "--host", "::1"])["host"], "[::1]")
+
+    def test_only_serve_is_a_server(self):
+        self.assertTrue(lgt._is_tharel("tharel", self.CMD))
+        self.assertFalse(lgt._is_tharel("tharel", ["tharel", "eval", "--model", "serve"]))
+        self.assertFalse(lgt._is_tharel("docker-init", self.CMD))
+
+    def test_format_from_flag_saved_model_or_default(self):
+        cmd = lambda *a: ["tharel", "serve", "--model", self.root, *a]
+        self.assertIsNone(lgt.tharel_saved_format(cmd()))           # no config.json: unknown
+        path = os.path.join(self.root, "config.json")
+        with open(path, "w") as f:
+            f.write('{"hidden_size": 8}')
+        self.assertEqual(lgt.tharel_saved_format(cmd()), "w8a8")
+        self.assertEqual(lgt.tharel_saved_format(cmd("--format", "bf16")), "bf16")
+        with open(path, "w") as f:
+            f.write('{"quantization_config": {"quant_method": "tharel", "format": "w4a8"}}')
+        self.assertEqual(lgt.tharel_saved_format(cmd()), "w4a8")
+
+    def test_the_key_comes_from_the_environment(self):
+        child = subprocess.Popen(["sleep", "30"], env={"THAREL_API_KEY": "k1"})
+        empty = subprocess.Popen(["sleep", "30"], env={})
+        try:
+            time.sleep(0.2)
+            self.assertEqual(lgt._tharel_api_key(child.pid), "k1")
+            self.assertIsNone(lgt._tharel_api_key(empty.pid))
+        finally:
+            for p in (child, empty):
+                p.kill()
+                p.wait()
+
+    def test_the_config_panel_lists_the_options(self):
+        cfg = lgt.settings_from_cmd(self.CMD, lgt._THAREL_FLAG_GROUPS)
+        self.assertIn(("device", "1"), cfg["loading"])
+        self.assertIn(("type", "i8"), cfg["cache"])
+        self.assertNotIn("other", cfg)
+
+
+class TharelProbeFigures(Base):
+    def setUp(self):
+        super().setUp()
+        self._time = lgt.time
+        self.clock = FakeClock()
+        lgt.time = self.clock
+
+    def tearDown(self):
+        lgt.time = self._time
+        super().tearDown()
+
+    def probe(self):
+        pr = lgt.TharelProbe("8123")
+        pr._cmdline = lambda: TharelCommandLine.CMD
+        pr.body = ""
+
+        def get(path, timeout=2.5):
+            if pr.body is None:
+                raise TimeoutError()
+            if path == "/v1/models":
+                return '{"data":[{"id":"Qwen3-8B","max_model_len":4096}]}'
+            return pr.body
+        pr._get = get
+        return pr
+
+    def tick(self, pr, body, dt=1.0):
+        self.clock.t += dt
+        pr.body = body
+        return pr.sample()
+
+    def row(self, s):
+        return lgt.endpoint_row(dict(s, port="8123", flavor="Tharel"))
+
+    def test_an_idle_new_server_reads_zeros_and_dashes(self):
+        s = self.tick(self.probe(), tharel_metrics(times={}))
+        self.assertEqual((s["active"], s["queued"], s["kv"], s["kv_used"], s["kv_cap"]),
+                         (0, 0, 0.0, 0, 3200))
+        self.assertEqual((s["refused"], s["cancelled"], s["gen_total"], s["prompt_total"]),
+                         (0, 0, 0, 0))
+        # no request yet: nothing to take a mean of
+        for key in ("ttft_avg", "ttft_last", "tpot_avg", "e2e_avg", "pp_last", "tg_last",
+                    "reuse", "reuse_recent", "step_ms"):
+            self.assertIsNone(s[key], key)
+        self.assertEqual((s["model"], s["ctx"], s["format"], s["kv_type"], s["device"],
+                          s["gpu_bus"]), ("Qwen3-8B", 4096, "w8a8", "i8", "1", "0000:47:00.0"))
+        row = self.row(s)
+        self.assertEqual((row["health"], row["resp_why"]), ("healthy", "no requests yet"))
+
+    def test_times_rates_and_reuse_of_a_request(self):
+        pr = self.probe()
+        self.tick(pr, tharel_metrics(times={}))
+        s = self.tick(pr, tharel_metrics(running=1, free=90, accepted=1, prompt=320, gen=20,
+                                         steps=21, step_s=1.0, times={
+                                             "computed": 320, "prefill": (0.5, 1),
+                                             "time_to_first_token": (0.6, 1)}))
+        self.assertAlmostEqual(s["pp_last"], 640.0)
+        self.assertAlmostEqual(s["ttft_last"], 0.6)
+        self.assertAlmostEqual(s["kv"], 0.1)
+        self.assertEqual(s["reuse_recent"]["frac"], 0.0)          # a real zero
+        s = self.tick(pr, tharel_metrics(finished=1, accepted=1, prompt=320, gen=100,
+                                         steps=100, step_s=4.95, times={
+                                             "computed": 320, "prefill": (0.5, 1),
+                                             "time_to_first_token": (0.6, 1),
+                                             "time_per_output_token": (0.05, 1),
+                                             "request": (5.5, 1)}))
+        self.assertAlmostEqual(s["tg_last"], 20.0)
+        self.assertAlmostEqual(s["tpot_avg"], 0.05)
+        self.assertAlmostEqual(s["e2e_avg"], 5.5)
+        self.assertAlmostEqual(s["step_ms"], 50.0)
+        self.assertEqual(s["resp_rate"], 1.0)
+
+    def test_recent_reuse_ignores_the_late_hit_counter(self):
+        pr = self.probe()
+        self.tick(pr, tharel_metrics(times={}))
+        # accepted: the prompt is counted, its hits and first token are not yet
+        s = self.tick(pr, tharel_metrics(accepted=1, prompt=320, times={}))
+        self.assertIsNone(s["reuse_recent"])
+        s = self.tick(pr, tharel_metrics(accepted=1, prompt=320, reused=288, running=1,
+                                         steps=1, times={"computed": 32, "reused": 288}))
+        self.assertAlmostEqual(s["reuse_recent"]["frac"], 0.9)
+        self.assertAlmostEqual(self.row(s)["cache_avg"], 0.9)
+
+    def test_reads_between_two_steps_do_not_hide_the_rate(self):
+        pr = self.probe()
+        at = lambda n: tharel_metrics(running=1, free=90, gen=n, steps=n, step_s=n, times={})
+        self.tick(pr, at(1))
+        rates = []
+        for n in range(2, 6):               # a step a second, read every 0.4 s
+            for dt in (0.4, 0.4, 0.2):
+                s = self.tick(pr, at(n if dt == 0.2 else n - 1), dt)
+                rates.append(s["tg"])
+        self.assertEqual(s["phase"], "generating")
+        self.assertAlmostEqual(rates[-1], 1.0)
+        self.assertAlmostEqual(s["run"]["avg"], 1.0)
+        # no step for longer than one can take: no longer believed
+        self.assertEqual(self.tick(pr, at(5), 2.0)["phase"], "generating")
+        self.assertEqual(self.tick(pr, at(5), 6.0)["phase"], "prefill")
+
+    def test_an_older_tharel_has_dashes_not_zeros(self):
+        s = self.tick(self.probe(), tharel_metrics(accepted=1, finished=1, prompt=10, gen=5))
+        for key in ("ttft_avg", "ttft_last", "tpot_avg", "e2e_avg", "pp_last", "resp_rate"):
+            self.assertIsNone(s[key], key)
+        self.assertEqual(s["gen_total"], 5)
+        self.assertEqual(self.row(s)["resp_why"], "server exports no failure counter")
+        self.assertEqual(lgt._why(dict(s, flavor="Tharel"), "pp"),
+                         "this Tharel exports no prefill time")
+        # without tharel_info the command line says what it can
+        self.assertEqual((s["format"], s["kv_type"], s["device"], s["gpu_bus"]),
+                         (None, "i8", "1", None))
+
+    def test_queue_full_counts_against_the_server_other_refusals_do_not(self):
+        s = self.tick(self.probe(), tharel_metrics(finished=8, cancelled=3, refused=5, full=2,
+                                                   times={}))
+        self.assertEqual(s["outcomes"], {"ok": 8, "error": 0, "abort": 3, "rejected": 2})
+        self.assertAlmostEqual(s["resp_rate"], 0.8)
+        self.assertEqual((s["refused"], s["cancelled"]), (5, 3))
+
+    def test_loading_then_answering_then_silent(self):
+        pr = self.probe()
+        s = self.tick(pr, None)
+        self.assertEqual((s["phase"], s["loading"], s["alive"]), ("loading", True, False))
+        self.assertEqual(self.row(s)["health"], "loading")
+        self.assertIsNone(self.row(s)["active"])
+        self.assertEqual(self.tick(pr, None)["phase"], "loading")   # again, then the wait
+        self.assertEqual(self.tick(pr, None, dt=0.1)["phase"], "loading")
+        s = self.tick(pr, tharel_metrics(times={}), dt=10)
+        self.assertEqual((s["phase"], s["loading"]), ("idle", False))
+        s = self.tick(pr, None, dt=10)
+        self.assertEqual((s["phase"], s["loading"], s["stale"]), ("not answering", False, True))
+
+    def test_a_refused_key_says_so(self):
+        s = self.tick(self.probe(), '{"error":{"code":"invalid_api_key"}}')
+        self.assertTrue(s["alive"] and s["metrics_off"] and s["auth_failed"])
+        self.assertIsNone(s["active"])
+        self.assertIn("API key", lgt._why(dict(s, flavor="Tharel"), "tg"))
+        text = " ".join(t for row in lgt._llama_rows(dict(s, flavor="Tharel", port="8123"), 120)
+                        for t, _a in row)
+        self.assertIn("API key refused", text)
+
+    def test_the_panel_names_the_card_and_the_refusals(self):
+        s = self.tick(self.probe(), tharel_metrics(refused=0, times={}))
+        d = dict(s, flavor="Tharel", port="8123")
+        text = "".join(t for row in lgt._llama_rows(d, 160) for t, _a in row)
+        for part in ("hip 1 at 0000:47:00.0", "refused 0", "cancelled 0", "w8a8"):
+            self.assertIn(part, text)
+
+    def test_power_is_the_one_card_or_a_dash(self):
+        gpus = [{"pci_addr": "0000:03:00.0", "power": 100.0},
+                {"pci_addr": "0000:47:00.0", "power": 0.0}]
+        power = lgt._tharel_power
+        self.assertEqual(power({"backend": "hip", "gpu_bus": "0000:47:00.0"}, gpus), 0.0)
+        self.assertEqual(power({"backend": "hip", "gpu_bus": "0000:03:00.0"}, gpus), 100.0)
+        self.assertIsNone(power({"backend": "cpu"}, gpus))
+        self.assertIsNone(power({"backend": "hip", "gpu_bus": None}, gpus))
+        self.assertEqual(power({"backend": "hip"}, gpus[:1]), 100.0)
+
+    def test_fleet_builds_a_tharel_probe(self):
+        found = lgt.discover_llama_servers
+        lgt.discover_llama_servers = lambda: [lgt.tharel_from_cmd(TharelCommandLine.CMD, "7")]
+        get = lgt.TharelProbe._get
+        lgt.TharelProbe._get = lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError())
+        try:
+            (d,) = lgt.sample_llama_fleet()
+            self.assertIsInstance(lgt._probes["8123"], lgt.TharelProbe)
+            self.assertEqual((d["flavor"], d["model"], d["alive"], d["phase"]),
+                             ("Tharel", "Qwen3-8B", False, "off"))
+            # the same port under a new process is a new server
+            first = lgt._probes["8123"]
+            lgt.sample_llama_fleet()
+            self.assertIs(lgt._probes["8123"], first)
+            lgt.discover_llama_servers = lambda: [lgt.tharel_from_cmd(TharelCommandLine.CMD, "8")]
+            lgt.sample_llama_fleet()
+            self.assertIsNot(lgt._probes["8123"], first)
+            lgt.discover_llama_servers = lambda: []          # it vanished
+            self.assertEqual(lgt.sample_llama_fleet(), [])
+            self.assertEqual(lgt._probes, {})
+        finally:
+            lgt.discover_llama_servers = found
+            lgt.TharelProbe._get = get
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
